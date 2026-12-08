@@ -14,7 +14,7 @@ This repo tells the story of the three architectures Demp has run on: what each 
 flowchart LR
     V1["<b>v1 · Mar–Jun 2026</b><br/>Built to learn the heavy tools<br/>Kafka · EKS · pgvector · S3<br/>25 users"]
     V2["<b>v2 · May–Nov 2026</b><br/>One database does everything<br/>Postgres as the message bus<br/>4 processes on one machine"]
-    V3["<b>v3 · Nov 2026 →</b><br/>Built for many people<br/>Managed Postgres + one VPS<br/>work queue · lanes · events"]
+    V3["<b>v3 · Nov 2026 →</b><br/>Built for many people<br/>Managed Postgres + one VPS<br/>state is the queue · one fill engine"]
     V1 -- "hosting a free product<br/>cost too much" --> V2
     V2 -- "single-user assumptions<br/>baked into execution" --> V3
 ```
@@ -22,18 +22,21 @@ flowchart LR
 | | v1 | v2 | v3 |
 |---|---|---|---|
 | **The bet** | Use the industry-standard distributed stack and get hands-on with it | Strip everything back to one database and see what's actually needed | Keep the simplicity, remove the single-user assumptions |
-| **Coordination** | Kafka topics, SQLite, heartbeat leases | Polling one Postgres: request rows, leases, 1-second loops | One work-queue table, `LISTEN/NOTIFY`, lanes |
-| **Form filling** | Playwright workers on EKS, custom autoscaler | One Chrome on one machine, one global lock | Two workers × three lanes, fresh browser contexts |
+| **Matching** | Labels assigned once, set intersection | A model verdict per person per posting | Labels assigned once, a SQL join |
+| **Coordination** | Kafka topics, SQLite, heartbeat leases | Polling one Postgres: request rows, leases, 1-second loops | The application row is the queue: one-statement claims, fenced leases, `LISTEN/NOTIFY` |
+| **Answers** | — | Decided inside the fill | Planned in SQL before any browser opens |
+| **Form filling** | Playwright workers on EKS, custom autoscaler | One Chrome on one machine, one global lock, three hand-written fillers plus a self-taught engine | One engine for every board; two workers, each one Chrome with isolated lanes |
+| **Isolation between people** | — | Every query names its owner | Forced row-level security, one non-owner role per service |
 | **Files** | S3 with presigned URLs | Screenshots stored in Postgres rows | Object storage (R2), short-lived signed links |
-| **Where Submit runs** | The user's machine | Moving to the user's Chrome through an extension (Greenhouse first, from Oct 29) | The user's Chrome, through an extension |
+| **Where Submit runs** | The user's machine | Moving to the user's Chrome through an extension (Greenhouse first, from Oct 29) | The user's Chrome, through an extension, on every board |
 | **Why it ended** | Cost far out of proportion to 25 free users | Couldn't serve more than one person at a time | — |
 
 Read in order:
 
 1. **[v1: built to learn](docs/1-v1-built-to-learn.md).** The overbuilt version, and what it taught me.
 2. **[v2: one database does everything](docs/2-v2-one-database.md).** The rebuild, the Render plan I pulled, and why.
-3. **[v3: the VPS architecture](docs/3-v3-vps.md).** What runs today.
-4. **[How Demp learns a job board](docs/4-learning-boards.md).** The engine that fills forms it has never seen, with code.
+3. **[v3: built for many people](docs/3-v3-vps.md).** What runs today.
+4. **[How Demp fills and learns a job board](docs/4-learning-boards.md).** One engine for every board, and the learner that teaches it new ones, with code.
 5. **[Decision log](docs/5-decisions.md).** Every major call, what I considered, and what it cost.
 
 ---
@@ -46,7 +49,11 @@ Read in order:
 
 **Single-user assumptions hide in the execution model, not the schema.** v2's tables had a user column by September. The real assumptions were elsewhere: one global lock on form filling, one Chrome for everyone, and SERIALIZABLE transactions on every state change, which works when there's no contention to speak of. v3 is mostly about removing those.
 
-**Learn once, replay many times.** The biggest cost and reliability gains came from not asking an AI model what to do on every form. A dedicated learner works out a job board once. After that, every application on that board replays the learned steps deterministically, and the model is only called for answers the profile can't supply.
+**One home per fact.** v2 kept an application's status on the application and its pending work in a separate table, and the two could disagree. In v3 the application's state is its place in the queue, one function is the only thing that changes it, and every count is a query over an events log instead of a number stored beside the rows. Most of the bugs I'd had were two copies of one fact drifting apart.
+
+**Decide before you touch the browser.** v2 read each form, chose answers and typed them in one browser session, so every unanswerable question cost a whole fill and the person learned about missing answers one at a time. v3 stores forms as rows and plans answers with a SQL join first. A question gets mapped to a fact once for everyone, and the fill worker never sees the profile at all.
+
+**Learn once, replay many times.** The biggest cost and reliability gains came from not asking an AI model what to do on every form. A dedicated learner works out a job board once and writes that board's notes. After that, every application on that board is filled deterministically by one engine shared across all boards, and a new version of a board's notes has to pass every recorded fill of that board before it's used.
 
 **Keep the irreversible step next to the person.** Filling runs on servers. Submitting runs in the person's own browser. Partly that's trust, since they see exactly what's sent. Partly it's practical: in a 2026-09-30 test, submits from datacenter IP addresses were blocked by bot checks 4 out of 4 times.
 
@@ -61,12 +68,14 @@ All numbers are as of the date shown and come from the project's own records.
 | v1: users / applications / interviews | 25 / ~4,500 / 50 | Jun 2026 |
 | v2: real applications submitted (one user) | 270 | 2026-11-02 |
 | v2: postings ingested | ~8,000 | 2026-10-28 |
-| Codebase (v2/v3 repo) | ~70K lines of non-test TypeScript (~28K of it the fill engine), ~9,000 tests, 2,600+ commits | 2026-10-30 |
-| AI cost to learn a new board (one rehearsal on a test database) | $0.18 | 2026-10-30 |
-| AI cost of one application on that board afterwards | under $0.01, with no call to the expensive model | 2026-10-30 |
+| Codebase (v2/v3 repo, before the v3 rebuild) | ~70K lines of non-test TypeScript (~28K of it the fill engine), ~9,000 tests, 2,600+ commits | 2026-10-30 |
+| v2: AI cost to learn a new board (one rehearsal on a test database) | $0.18 | 2026-10-30 |
+| v2: AI cost of one application on that board afterwards | under $0.01, with no call to the expensive model | 2026-10-30 |
 | Parallel vs. serial filling, 9 forms (cloud test) | 324 s vs. ~665 s | 2026-09-30 |
 | Database size taken up by screenshots before v3 | 228 MB of 291 MB | 2026-11-02 |
-| v3: time from Submit press to fill start | `TBD after cutover` | — |
+| v3: time from a press to its fill starting | `TBD after cutover` | — |
+| v3: touchless rate (matched applications reaching submit with no edit and no relearn) | `TBD after cutover` | — |
+| v3: cost per submitted application | `TBD after cutover` | — |
 | v3: monthly hosting cost | `TBD after cutover` | — |
 
 ---
@@ -76,7 +85,7 @@ All numbers are as of the date shown and come from the project's own records.
 This repo describes the design fully: the flows, the trade-offs, the failures and what replaced them. What it leaves out is the material that took months of failed applications to build up:
 
 - the exact prompts
-- how learned boards are stored, and the vocabulary the learner is allowed to write in
+- how board notes are stored, and the vocabulary the learner is allowed to write in
 - per-board fixes (date pickers, custom dropdowns, upload widgets, multi-page sign-in flows)
 - the rules for answering screening and legal questions
 - browser and anti-bot settings
@@ -87,4 +96,4 @@ The ideas are all here; the accumulated detail that makes them work on dozens of
 
 ## Stack
 
-TypeScript on Node · Hono · React 19 + Vite · Postgres 17 · Patchright (a fork of Playwright) driving real Chrome · Anthropic Claude and Google Gemini · a Chrome extension for the submit step · Cloudflare R2 · v1 additionally used Kafka, SQLite, pgvector, Kubernetes (EKS) and S3.
+TypeScript on Node · Hono · React 19 + Vite · Postgres 17 (Render) · Patchright (a fork of Playwright) driving real Chrome · Anthropic Claude (v2 also used Google Gemini) · a Chrome extension for the submit step · Cloudflare R2 · one Hetzner VPS · v1 additionally used Kafka, SQLite, pgvector, Kubernetes (EKS) and S3.

@@ -1,169 +1,153 @@
-# How Demp learns a job board
+# How Demp fills and learns a job board
 
-Job applications live on dozens of different hiring systems. A few are big and consistent (Greenhouse, Lever, Ashby). The long tail is hundreds of smaller platforms and one-off company career sites, each with its own widgets, page flows and quirks.
+Job applications live on dozens of different hiring systems. A few are big and consistent (Greenhouse, Lever, Ashby, Workday). The long tail is hundreds of smaller platforms and one-off company career sites, each with its own widgets, page flows and quirks.
 
-Demp handles them in two ways:
+v3 handles all of them the same way:
 
-- **Known boards** have hand-written drivers. Every driver implements the same interface: read the form, fill one field, recognise the final Submit control, and check whether the posting is still live.
-- **Every other board** goes through the **self-taught engine**, which implements that same interface. Instead of hand-written code, it uses a playbook the engine learned itself: how to get into the application, what each box needs, and how to move to the next page.
+- **One fill engine** reads the live page and fills it. It has no board-specific code.
+- **Board notes** hold what differs between boards. Notes are data, versioned and immutable. Greenhouse, Lever, Ashby and Workday are just boards whose notes were written first.
+- **A learner** writes the notes for a board Demp has never seen, and repairs them when a board changes.
 
-This page covers the self-taught engine, which is the part that took the most iterations.
+This is the part of Demp that took the most iterations, and the part where most of the reliability work lives.
 
 ## The core idea: learn once, replay many times
 
 Asking an AI model to fill every form live is expensive and doesn't repeat. The same form can come out differently on two runs, so failures can't be reproduced. Demp splits the work instead:
 
-1. A **learner** works out a board **once**, using an AI model that operates the page through a small set of guarded tools.
-2. Only the steps that worked are saved as that board's playbook.
-3. Every later application on that board **replays the playbook deterministically**. The expensive model isn't called at all. A cheap model is used only to write answers the profile can't supply and to look over the finished form.
+1. A **learner** works out a board **once**, using a strong model that operates the page through a small set of guarded tools.
+2. Only what worked is saved, as a new version of that board's notes.
+3. Every later application on that board **replays the plan through the engine deterministically**. The strong model isn't called at all. Answers were already planned before the browser opened ([v3, section 5](3-v3-vps.md#5-planning-happens-before-the-fill)), and a cheap model only looks over a sample of finished forms.
 
-In one rehearsal on a test database (2026-10-30), learning a new board cost **$0.18** of AI calls. Each application on it afterwards cost **under $0.01**, with no call to the expensive model.
+## The engine
+
+### Read the live page, not a copy of it
+
+v2's fillers read a text copy of the page's HTML. That copy misses what custom widgets hold in their own state, goes stale the moment the page redraws, and can't see inside some frames. v3's reader runs inside the live page and produces a **field map**: one record per question, with its label, kind of widget, options, whether it's required, and which earlier answer reveals it.
+
+- **Stable ids.** A question's id comes from the board's own name for it where the board has one. Position only breaks ties, so two questions with the same wording (your name and a reference's name) still get two ids and two answers.
+- **Found again before every action.** A held reference to a box goes stale when the page redraws, and some boards redraw constantly. Before each action the engine finds the box again by its question, and never settles for the neighbour.
+- **Only real questions are filled.** Boxes a person couldn't see, and "autofill from résumé" boxes, are never filled. A file goes to the box its label names, never to the first file box on the page.
+
+### Shared widget handlers
+
+A custom dropdown on one board is usually the same component library as on fifty others. Handlers are stored per **widget fingerprint**, not per board, so a fix for one board's date picker reaches every board that uses it. Any change to a shared handler has to pass the recorded fills of every board that uses it.
+
+### Wait on the page, not the clock
+
+The engine tracks the page's network requests. After typing into a search box it waits for the reply to *that* text to arrive and be drawn before it picks an option, instead of sleeping a fixed time. That makes fills faster on fast pages and correct on slow ones, including in a person's own browser on a slow connection, where the extension uses longer limits.
+
+### Outcomes, in order of precedence
+
+When a fill ends, exactly one outcome describes it, and the order is deliberate:
+
+```ts
+export type EngineOutcome = 'filled' | 'new-required-question' | 'new-control' | 'faulty-control' | 'timeout' | 'send-blocked';
+
+/** The run's outcome from what it found, first that holds: the page tried to send (a request the send block refused); the deadline;
+ *  a planned, shown box no recipe can work; a required question the plan does not answer; an answer not stuck or not reached; else
+ *  filled. */
+export function outcomeOf(s: { sendBlocked: boolean; timedOut: boolean; newControl: boolean; newRequired: boolean; incomplete: boolean }): EngineOutcome {
+  return s.sendBlocked ? 'send-blocked' : s.timedOut ? 'timeout' : s.newControl ? 'new-control' : s.newRequired ? 'new-required-question'
+    : s.incomplete ? 'faulty-control' : 'filled';
+}
+```
+
+A page that tried to send outranks everything, because it means the safety net was the only thing between a draft and a real application. A fill can't send: it never clicks a send control, never presses Enter in a box, and requests to the board's send address are refused at the network layer while it runs.
+
+### Whose problem is a failure?
+
+When a fill can't finish, the important question is **whose problem it is**:
+
+- **The board's.** A control no handler can drive (`new-control`), or one whose answer won't stick (`faulty-control`). The application goes back to wait, its minimum notes version is set one above the version that failed, and the board goes to the learner with that reason.
+- **The plan's.** A new required question appeared since the form was stored (`new-required-question`). The new fields are saved, the form's version goes up, and the application is re-planned. The engine never plans inside a fill.
+- **The person's.** Their answer matches none of the options, or they have no document for an upload. With planning before the fill, this is caught at planning, before any browser opens, and becomes a question on their card.
+
+Getting this split right matters in both directions. Calling a person's problem structural wastes AI money relearning a board that works. Calling a board's problem the person's asks them to fix something they can't.
 
 ## A board's life
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Unlearned: a matched posting on an unknown board
-    Unlearned --> Learning: learner claims the board
-    Learning --> Learned: one clean, verified sample
-    Learning --> Unlearned: sample says nothing about the board<br/>(posting gone, AI outage), not counted
-    Learning --> NeedsHelp: 3 failed samples
-    Learned --> Learned: replay succeeds
-    Learned --> Repairing: replay hits a structural failure
-    Repairing --> Learned: fixed, waiting applications re-filled
-    Repairing --> Learned: not reproduced, the person's answer was the problem
-    Repairing --> Unlearned: unfixed twice for the same control
-    NeedsHelp --> Unlearned: admin presses Try again
+    [*] --> unknown: a matched posting on a new board
+    unknown --> learning: learner claims the board
+    learning --> probation: judge and replay gate pass
+    learning --> frozen: 3 failed attempts, admin alerted
+    probation --> graduated: 100 consecutive clean fills
+    probation --> frozen: a probation fill fails its check
+    graduated --> canary: an edit to its notes
+    canary --> graduated: clean on its share of fills
+    canary --> frozen: fails
+    graduated --> frozen: repair trigger
+    frozen --> graduated: repaired, gate passed, batch passed
+    frozen --> unknown: admin presses Try again
 ```
 
 ### 1. Queue
 
-A matched posting on a board nobody has learned yet puts one **learn this board** task in the work queue. Boards that block the most people's applications go first. A person's fill never stops to learn: it moves on, and the application waits until the board is learned.
+There's no separate learning queue. A board's priority is simply how many applications are waiting on it, counted with a `GROUP BY` over applications in `pending_fill` whose board isn't fillable yet. Boards that block the most people's applications go first, and a person's fill never stops to learn. The learner claims a board by taking a fenced lease on the board's own row (16 minutes, renewed every 60 seconds). A learner whose lease lapsed and finds the board held under a newer epoch throws its work away.
 
 ### 2. Learn, as a practice applicant
 
-The learner never uses a real person's profile. It applies as a **practice applicant**, a made-up person whose profile is deliberately rich enough to exercise every kind of question, in its own isolated browser. It stops before Submit, every time.
+The learner never uses a real person's profile. It applies as a **practice applicant**, a made-up person whose profile is deliberately rich enough to exercise every kind of question, in its own isolated browser session. It stops before Submit, every time.
 
-The model sees a text snapshot of the page in which every control has a short tag, and it acts only through a few tools. Rules in code decide what it may **not** do, whatever it decides:
+Every learn records its **reason**, and the reason decides how much gets rewritten:
 
-- type a real answer itself (answers come from the profile, never from the model)
-- press the final send control
-- leave the application
+| Reason | What the learner does |
+|---|---|
+| Fresh learn | drives the whole form and writes complete notes |
+| New control | gets the current notes and edits only that control |
+| Faulty control | gets the current notes and edits only that control |
+| Full reformat | the board changed its form wholesale; treated like a fresh learn |
+
+The model acts only through a few tools, and rules in code decide what it may **not** do, whatever it decides: type a real answer itself, press the final send control, or leave the application. A cap on model turns per attempt, and daily ceilings across all learning, bound what any one board can cost.
 
 ### 3. Verify before trusting
 
-One clean sample is enough to learn a board, but "clean" is strict:
+A new version of a board's notes passes three gates before any real application uses it:
 
-- every required box reads back the value it was given
-- every page advances
-- the final Submit control is found, and not pressed
-- a cheap model then looks at screenshots of the whole filled form for anything empty, wrong, or showing a validation error
+1. **A judge.** A cheaper model, with its own prompt, reviews the practice applicant's attempt from the screenshots, the planned answers and the page. A judge fail means another attempt, up to three, after which the board is frozen and I'm alerted.
+2. **A write gate.** The notes must parse and pass lint rules.
+3. **A replay gate.** The new version must pass every recorded fill for that board at 100% (see below). Every posting on that board that ever failed joins the set for good, so a fix to one control can't silently break another.
 
-The screenshot check is told **whether** each box was answered, never **what** the answer was, so no personal value reaches that call:
+Then a fresh board enters **probation**: every fill gets the screenshot check until 100 consecutive clean fills, and then the board graduates. An edit to a graduated board goes out as a **canary** on a small share of fills first.
 
-```ts
-/** The cheap screenshot check. One look at a filled form's pictures: which boxes look empty, wrong, or show a
- *  validation message. The plan says WHETHER a box was answered, never what the answer was, so no personal
- *  value reaches this call. */
-export interface FillCheckItem {
-  label: string; type: string; required: boolean;
-  planned: 'answered' | 'left-blank' | 'file';
-  readBack?: 'verified';   // the filler's own read-back already confirmed this box
-}
-export type FillCheckProblem = { label: string; kind: 'empty' | 'wrong' | 'validation' | 'not-shown'; reason: string };
-export type FillCheckReport = { ok: true } | { ok: false; problems: FillCheckProblem[] };
-```
+An attempt that tells us nothing about the board isn't counted against it: a posting that turned out to be closed, an AI outage, a crash. The lease is given back and the attempt doesn't count as a strike.
 
-### 4. Failures that don't count
+### 4. Recorded fills, replayed offline
 
-A sample that tells us nothing about the board isn't counted against it. That covers a posting that turned out to be closed, and an AI outage. Only real failures count, and three of those park the board for an admin. On a crash or outage the claim is released, the attempt isn't counted, and the error goes up to the caller:
+Every practice-applicant fill can be recorded, including the page and all of its network traffic. A recording replays offline with the network cut, and the page comes back with the same boxes. Searches return the recorded results when the same text is typed. Pressing Send inside an offline replay is refused, and the test can see exactly what the page tried to send.
 
-```ts
-} catch (e) {
-  await releaseLearning(db, fam.family, owner, 'unlearned');   // never burn a sample on a crash or an offline machine
-  throw e;
-}
-```
+That gives every board a test suite of real pages that runs in seconds, costs nothing, and can't touch the real board. It's also how the checks are graded: known-good recordings are broken on purpose, and each of the three checks is scored on what it catches. On the test pages the checks were built against:
 
-### 5. Replay, and deciding whose problem a failure is
+| Mistake planted | Read-back | Accessibility second look | What the send carried |
+|---|---|---|---|
+| a box skipped | ✓ | ✓ | ✓ |
+| two answers swapped | ✓ | ✓ | ✓ |
+| the neighbouring option | ✓ | ✓ | ✓ |
+| a value cleared | ✓ | ✓ | ✓ |
+| the upload dropped | ✓ | — | ✓ |
+| a value set by script | — | — | ✓ |
 
-When a replay can't fill a box, the important question is **whose problem it is**:
+The last row is the one that justified building the third check: a value set by script shows correctly on screen and reads back correctly, but the page's own state never heard about it, so the application would go out with that box empty. Only comparing what the send carries catches it.
 
-- **The board's** (structural): the control isn't there, isn't what was recorded, the click didn't take, or a new required box appeared. The fill stops, the application waits, and a **repair job** goes to the learner.
-- **The person's**: their saved answer matches none of the options, or they have no document for an upload. The box is flagged for the person, and the application goes to review as normal.
+Real people's fills are never fully recorded. They keep the field map, the action log and timings, with no answer values and no cookies.
 
-That decision is one small rule:
+### 5. Repair
 
-```ts
-/** A replay failure is the board's when the control is not found, is not what was recorded, the gesture does not
- *  take, the stored step left the page or would press the send button, or the box has no stored step at all.
- *  It is the person's when their saved answer matches none of the options, when they have no document for the
- *  question, or when there is nothing to type. */
-export function isStructuralFailure(outcome: ReplayOutcome | null, plan: FieldPlan): boolean {
-  if (plan.value == null) return false;
-  if (outcome === null) return true;
-  return !outcome.ok && !PERSONS_FAILURES.has(outcome.failureClass);
-}
-const PERSONS_FAILURES: ReadonlySet<string> = new Set(['no-option-matches', 'no-document']);
-```
+When a trusted board starts producing bad fills, the repair loop stops the damage, fixes the notes and requeues:
 
-Getting this split right matters in both directions. Calling a person's problem structural wastes AI money relearning a board that works. Calling a board's problem the person's asks them to fix something they can't.
+1. **Triggers:** flags from several people on one posting, a failed screenshot check on a graduated board, or a drop in first-try success for one board and version. All three are computed from events.
+2. **Freeze:** one row write on the board. Nothing on it is claimable, its review cards are hidden, and approved applications are held back from the extension, all through the same join.
+3. **Relearn** with the reason recorded, against several of the board's applications, both ones that passed before and ones that haven't been filled.
+4. **Gate:** the new version must pass the board's recorded fills at 100%, and the posting that triggered the freeze joins them for good. It joins by being recorded again with the practice applicant: a person's own fill, answers and screenshots never go to the learner.
+5. **Batch test** on a set of the frozen applications.
+6. **Unfreeze:** the board's waiting applications go back to `pending_fill` with the new minimum version. Ones the person had already reviewed are marked for a second look.
 
-### 6. Repair
-
-The learner takes the repair job, re-runs one of the waiting applications' postings as the practice applicant, and fixes **only the named control**. Every repair ends one of three ways:
-
-| Outcome | Meaning | What happens |
-|---|---|---|
-| **Fixed** | The new step works and was saved | Every waiting application is re-filled |
-| **Not reproduced** | The control worked fine for the practice applicant | It was the person's answer after all; the box is flagged for them |
-| **Unfixed** | Still broken | Applications go to human review; a second unfixed repair of the same control sends the whole board back to be relearned |
-
-As in v1, a playbook is invalidated **by failure, not by age**. Boards change without notice, so any fixed lifetime would be either wasteful or stale.
-
-The repair evidence is a text snapshot with every answer, profile fact and file name replaced, plus the cheap check's report. The person's own screenshots never go to the learner.
-
-## Working safely with several workers
-
-The learner and the fill workers share the database, so every handoff has to survive crashes and races.
-
-**Claiming work** is a single atomic statement. It takes the oldest open job, or one whose holder's lock has gone stale because its worker died:
-
-```sql
-UPDATE board_repairs SET state = 'claimed', lock_owner = $1, lock_at = $2, updated_at = $2
- WHERE id = (SELECT id FROM board_repairs
-              WHERE state = 'open' OR (state = 'claimed' AND (lock_at IS NULL OR lock_at < $3))
-              ORDER BY created_at, id
-              LIMIT 1
-              FOR UPDATE SKIP LOCKED)
-RETURNING *;
-```
-
-**Holding work.** The claim is renewed at every model turn, screenshot check and database write. A run that loses its claim stops at once and writes nothing.
-
-**Finishing work: applications first, then the job.** A crash between those two steps leaves a claimed job that a later run picks up again. It never leaves a closed job whose applications are still waiting.
-
-**Forced stops give work back** instead of making it wait for a lock to expire. Only the claim's holder can release it:
-
-```ts
-export async function releaseInHand(db: Sql, state: LearnerState, owner: string, now: number): Promise<void> {
-  const held = state.inHand;
-  state.inHand = null;
-  if (held === null) return;
-  try {
-    if ('family' in held) await releaseLearning(db, held.family, owner, 'unlearned');
-    else await releaseRepairJob(db, held.repairId, owner, now);
-  } catch (err) { console.warn('[learn] could not give back the work in hand:', msg(err)); }
-}
-```
-
-**Spending limits.** Daily ceilings on AI calls and model turns pause the learner, and each attempt has its own cap on model turns.
-
-*(Excerpts are from the real code, lightly trimmed: internal references to specs and rulings were removed; the screenshot-check comment is condensed from the file header; the SQL is shown with standard `$n` placeholders, a full column list, and without an optional filter for jobs the caller is skipping.)*
+Two failed repairs leave the board frozen and alert me. As in v1, notes are invalidated **by failure, not by age**. Boards change without notice, so any fixed lifetime would be either wasteful or stale.
 
 ## How it got here
 
-v2 started from a clean repository, so this engine was rebuilt rather than ported from v1, and it went through four designs before it settled. Each was replaced because of something measured.
+The engine went through five designs. Each was replaced because of something measured.
 
 | When | Design | Why it was replaced |
 |---|---|---|
@@ -171,16 +155,18 @@ v2 started from a clean repository, so this engine was rebuilt rather than porte
 | Sep 2026 | **Agent decides "ready"**, with a repair button for the person | A check on 2026-09-30 found 45 of 77 "ready" applications had a box that hadn't taken its answer. The agent's own read-back missed boxes, and a crashed check counted as a pass. The fix: an independent check decides "ready", and a check that couldn't run never counts as one |
 | Oct 19 | Triage | 136 self-taught applications stuck in the human-review list. The diagnosis was that the shape of the engine was the problem, not any one bug |
 | Oct 21–27 | **Driver:** the model acts *on* the page through guarded tools; the program replays what it learned and calls the model only at the failing step | Worked, but learning ran inside each person's fill. One person's press waited 13.6 minutes behind a learning run they hadn't asked for |
-| Oct 29–30 | **Separate learner with a practice applicant.** Fills can no longer learn at all; the code was removed, not switched off | Current design |
-| Nov 2026 | **Learning upstream** (v3): learn tasks are rows in the shared work queue | Current design |
+| Oct 29–30 | **Separate learner with a practice applicant.** Fills can no longer learn at all; the code was removed, not switched off | Still two engines: three hand-written fillers beside the self-taught one, all reading a text copy of the page. In one rehearsal on a test database, learning a board cost $0.18 and each later application under $0.01 |
+| Nov 2026 | **One engine for every board** (v3): the live-page reader, shared widget handlers, network-aware waiting, board notes as versioned data, recorded fills as the test suite, learning in the board's own lease | Current design |
 
 The thread through all of them: **the model should do as little as possible, as rarely as possible, and never be the one that decides its own work is correct.**
+
+*(The code excerpt is from the real code, lightly trimmed.)*
 
 ## What this page leaves out
 
 - the prompts
-- the format playbooks are stored in, and the vocabulary the learner is allowed to write
-- the page-reading code that turns a live page into the tagged snapshot
+- the format board notes are stored in, and the vocabulary the learner is allowed to write
+- the page-reading code
 - per-board fixes
 - the rules for screening and legal questions
 - browser settings

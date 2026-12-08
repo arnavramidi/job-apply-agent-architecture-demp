@@ -85,10 +85,11 @@ Users' personal data and ATS credentials were protected by:
 | Kept (it shows up again in v2/v3) | Dropped |
 |---|---|
 | Learn once, replay deterministically | Kafka: one database turned out to be enough |
-| A separate learner with its own queue | Kubernetes and the custom autoscaler: a fixed pool of workers on one box covers this load |
+| A separate learner, so no fill waits on learning | Kubernetes and the custom autoscaler: a fixed pool of workers on one box covers this load |
 | Invalidate learned scripts on failure, not on a timer | SQLite as the system of record |
 | Submit runs next to the user | pgvector and the per-user rerank |
 | Fair scheduling across users | |
+| Matching by labels assigned once (dropped in v2, back in v3) | |
 | Encrypted credentials, redacted logs, short-lived file links | |
 
 The lesson I took from v1 wasn't that those tools are bad. It was that the size of the infrastructure should follow the load, not what I want to learn next. v2 started from the other end: the least infrastructure that could possibly work.
