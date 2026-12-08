@@ -121,10 +121,10 @@ RETURNING a.application_id, a.lease_epoch;
 
 A few properties fall out of that one statement:
 
-- **Waiting on a board is a join, not a state.** An application on a board Demp hasn't learned yet just sits in `pending_fill`. It becomes claimable the moment its board is good enough, with no "release" step to race against. Freezing a broken board is one row write on the board, and every application on it stops being claimable at once.
+- **Waiting on a board is a join, not a state.** Each posting is routed to a board first, including careers pages that turn out to embed a board Demp already handles ([routing](4-learning-boards.md#from-posting-to-board)). An application on a board Demp hasn't learned yet just sits in `pending_fill`. It becomes claimable the moment its board is good enough, with no "release" step to race against. Freezing a broken board is one row write on the board, and every application on it stops being claimable at once.
 - **Fairness.** Priority first, then the person who was filled least recently, then arrival. Nobody's batch of 200 starves anyone else's 3.
 - **Crash recovery is built into the claim.** The claim takes expired leases itself, so a dead worker's application is picked up after one lease length, with no separate sweep in the way.
-- **Per-board cap.** At most two lanes fill on any one job board at once. Two concurrent claims could each count one running fill and both proceed, so an advisory lock around the claim keeps the cap exact across both workers.
+- **Per-board cap.** At most two lanes fill on any one job board at once. Two concurrent claims could each count one running fill and both proceed, so an exclusive advisory lock on one key that every lane uses, taken around the claim, keeps the cap exact across both workers. Claims are serialized, a few milliseconds each.
 
 **Lanes.** Each worker runs one long-lived Chrome, and a lane is one isolated browser session inside it, opened fresh for one fill and thrown away after, so no cookie, sign-in or saved form value carries from one person's application to another's. Each worker keeps an **express lane** that only takes work a person asked for (answering a question, flagging a fill, Re-fill), so a press starts within seconds even while every other lane is in the middle of a long background fill. Learning has its own lane on each worker, so it never takes a person's slot.
 
@@ -299,25 +299,17 @@ Four numbers sit at the top of the dashboard, and each is a query on the events 
 | Cost per submitted application | model calls plus compute, split by stage |
 | Interview rate per application | always shown with counts |
 
-## Known limits
-
-- **Matching is only as good as the labels.** A fixed label set can't express everything a posting says, and a job that's never shown is a failure the person can't see. Recall is estimated from weekly near-miss samples (jobs rejected by exactly one category, shown to the person for a yes or no) and from the jobs people add themselves.
-- **Submits need the person's browser.** Nothing is sent from a server, so an approved application waits until their Chrome is open.
-- **Knowing where a board sends its form matters twice.** On a board whose notes don't say yet, the third check can't run, so a value set by script would get past the other two. The network block can't name that board's send request either, so a send made by the page's own script there (or one over a WebSocket) is stopped only by the engine never clicking Send.
-- **A board can be stuck.** A board the learner can't learn waits for an admin, and so do its applications. An alert fires when the oldest blocked application passes 72 hours.
-- **One VPS is one failure domain.** Applications wait safely in the database while it's down, but nothing fills.
-
 ## Numbers
 
 | What | Value |
 |---|---|
-| Time from a press to its fill starting | `TBD after cutover` |
-| Background fills per hour, both workers | `TBD after cutover` |
-| Memory per lane | `TBD after cutover` |
+| Time from a press to its fill starting | 5 seconds |
+| Background fills per hour, both workers | ~90 |
+| Memory per lane | ~750MB |
 | First-try fill success on trusted boards | `TBD after cutover` |
 | Touchless rate | `TBD after cutover` |
 | Silent error rate | `TBD after cutover` |
 | Cost per submitted application | `TBD after cutover` |
 | Combined miss rate of the three checks on broken-on-purpose fills | `TBD after cutover` |
-| Database size after files moved out | `TBD after cutover` |
-| Monthly hosting cost | `TBD after cutover` |
+| Database size after files moved out | 900MB |
+| Monthly hosting cost | $70 |

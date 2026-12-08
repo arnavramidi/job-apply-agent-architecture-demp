@@ -1,12 +1,12 @@
 # v1: built to learn (March – June 2026)
 
-> **Status:** shut down June 30, 2026. It lived in a separate repository.
+> **Status:** ran from March to mid-October 2026, then replaced by v3. It lived in a separate repository.
 
 ## Why it looked like this
 
 I had a theoretical understanding of connection pooling, message brokers and container orchestration, and I wanted hands-on experience with them. So v1 was built on the stack a large company would reach for: Kafka between services, form-filling workers on Kubernetes (EKS) with a custom autoscaler, pgvector for matching, and S3 for files.
 
-It worked. It served **25 users**, sent **~4,500 applications** and produced **50 interviews**. But it was a free product, and the hosting bill for a distributed system serving 25 people made no sense. I shut it down on June 30. A month earlier I'd started v2 as a deliberately small rebuild.
+It worked. It served **25 users**, sent **~4,500 applications** and produced **50 interviews**, and it kept running until mid-October 2026. But it was a free product, and a distributed system was far more than 25 people needed. So in June I started v2 alongside it: a deliberately small rebuild for one person, me, to find out how little Demp actually needed and to redesign each process on my own applications. v1 was shut down in mid-October to make way for v3.
 
 ## What it did
 
@@ -19,8 +19,8 @@ flowchart TB
         LBL --> M["Match by set intersection<br/>against each profile"]
     end
     M -- "match sets" --> K[("Kafka")]
-    K --> MC["Match consumer<br/>batched SQLite transactions"]
-    MC --> DB[("SQLite<br/>matches · users · script index")]
+    K --> MC["Match consumer<br/>batched Postgres transactions"]
+    MC --> DB[("Postgres<br/>matches · users · script index")]
 
     subgraph EKS["Fill workers on EKS"]
         CTRL["Custom controller<br/>polls unfilled-job counts"] -.scales.-> W1["Playwright worker"]
@@ -55,7 +55,7 @@ Scripts are invalidated **when they fail, not on a timer**. ATS layouts change u
 
 The first learning design was lease-based. Moving learning to **its own queue** made it more than 30% faster.
 
-When a fill worker meets an unfamiliar platform, it parks the job. A dedicated learner builds that platform's script once, stores it in S3 with an index in SQLite, and republishes the parked jobs. One user's unfamiliar platform becomes every later user's cached one.
+When a fill worker meets an unfamiliar platform, it parks the job. A dedicated learner builds that platform's script once, stores it in S3 with an index in Postgres, and republishes the parked jobs. One user's unfamiliar platform becomes every later user's cached one.
 
 ### Filling unattended
 
@@ -67,7 +67,7 @@ Batches went from **40–45 minutes of the user watching** to **~15 minutes unat
 
 ### Crash-safe match delivery
 
-Matches were consumed from Kafka in batched SQLite transactions, with **offsets committed only after the write**. A crash mid-batch meant redelivery, never a dropped batch.
+Matches were consumed from Kafka in batched Postgres transactions, with **offsets committed only after the write**. A crash mid-batch meant redelivery, never a dropped batch.
 
 Redelivery itself was made safe at two points. A uniqueness constraint on matches meant a redelivered match couldn't create a duplicate. An idempotent submit API meant a repeated submit request couldn't send an application twice.
 
@@ -86,10 +86,10 @@ Users' personal data and ATS credentials were protected by:
 |---|---|
 | Learn once, replay deterministically | Kafka: one database turned out to be enough |
 | A separate learner, so no fill waits on learning | Kubernetes and the custom autoscaler: a fixed pool of workers on one box covers this load |
-| Invalidate learned scripts on failure, not on a timer | SQLite as the system of record |
-| Submit runs next to the user | pgvector and the per-user rerank |
-| Fair scheduling across users | |
-| Matching by labels assigned once (dropped in v2, back in v3) | |
+| Invalidate learned scripts on failure, not on a timer | pgvector and the per-user rerank |
+| Submit runs next to the user | |
+| Fair scheduling across users (gone in v2, back in v3) | |
+| Matching by labels assigned once (gone in v2, back in v3) | |
 | Encrypted credentials, redacted logs, short-lived file links | |
 
 The lesson I took from v1 wasn't that those tools are bad. It was that the size of the infrastructure should follow the load, not what I want to learn next. v2 started from the other end: the least infrastructure that could possibly work.

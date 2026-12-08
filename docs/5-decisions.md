@@ -21,10 +21,25 @@ The major calls, oldest first. Each entry has what I chose, what I considered, a
 - **Instead of:** a lease-based design.
 - **Why:** over 30% faster, and one user's new platform becomes every later user's cached one.
 
-### v1 → v2 · Shut down the distributed version
-- **Chose:** turn off v1 (June 30, 2026) and rebuild from the smallest possible base.
-- **Why:** hosting cost was out of proportion to a free product with 25 users. The scale v1 was built for wasn't the scale it had.
-- **Cost:** existing users lost the service while v2 caught up.
+### v1 → v2 · Start over small, alongside v1 (June 2026)
+- **Chose:** keep v1 serving its users, and start a stripped-down single-user rebuild next to it.
+- **Instead of:** adding to v1, or rebuilding it in place.
+- **Why:** a free product with 25 users didn't need a distributed system, and a small version was easier to redesign one process at a time and test on my own applications.
+- **Cost:** two codebases to keep alive for four months.
+
+### v2 · Check for an embedded known form before learning (early Oct 2026)
+- **Chose:** when a posting's URL isn't on a known board, inspect the page for an embedded form from an ATS Demp already handles (by driver or by playbook), run one trial fill with it as the practice applicant, and label the posting and its site with that ATS only if the trial is clean.
+- **Instead of:** learning every unknown URL from scratch, or trusting the embed match without a trial.
+- **Why:** many careers pages are a known ATS underneath, so recognizing one costs a page load, a replay and a cheap review instead of a full learning run. The trial is there because embedded forms are often tweaked.
+- **Cost:** a failed trial is paid on top of the full learning that follows it. Only the first posting on a site pays the trial; later ones are labeled already.
+
+### v2 · Prompt caching on every model call (early Oct 2026)
+- **Chose:** mark the unchanging prefix of every Claude call (tool definitions, instructions) with a cache breakpoint.
+- **Why:** a learning run is many calls in a row with the same prefix. After the first, each call pays full price only for the new page snapshot.
+
+### v1 → v3 · Shut v1 down (mid-October 2026)
+- **Chose:** turn v1 off and replace it with v3.
+- **Why:** the rebuild was ready to take its place, and the distributed stack was the wrong size for a free product.
 
 ### v2 · No Kafka, no Redis: the database is the message bus
 - **Chose:** one Postgres for jobs, work requests, leases and heartbeats.
@@ -141,7 +156,7 @@ The major calls, oldest first. Each entry has what I chose, what I considered, a
 - **Cost:** a job hidden by a wrong label is a failure the person never sees, so recall is measured separately, with near-miss samples and the jobs people add themselves.
 
 ### v3 · Learning automatically, with a ceiling per board
-- **Chose:** every board with waiting applications gets learned, most-blocking first, in its own lane, with a cap on model turns per attempt, three attempts before an admin is asked, and daily ceilings across all learning.
+- **Chose:** every board with waiting applications gets learned, most-blocking first, in its own lane, with a cap on model turns per attempt (40 per page, 120 per job), three attempts before an admin is asked, and daily ceilings across all learning.
 - **Instead of:** learning only when someone asks for a specific board.
 - **Why:** coverage of the long tail is the long-run payoff of the whole design, and nobody's fill ever waits on learning.
 - **Cost:** AI spend that grows with the number of new boards, not with use. The ceilings are what keep it predictable.
